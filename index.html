@@ -1908,9 +1908,13 @@ ATURAN WAJIB KERANGKA TKA SD/MI (Perkaban BSKAP No. 047/H/AN/2025):
             return q;
         };
 
+        // Survey Karakter bukan soal TKA: tidak memiliki kunci, skor, atau validasi benar/salah.
+        const isSurveyCharacterItem = (q) => !!q && (q.type === 'survey' || q.subject === 'Survey Karakter' || q.examType === 'survey_karakter');
+
         // Validator utama TKA SD. Didefinisikan sebelum validator AI agar
         // generator lokal maupun AI dapat memakai pemeriksaan yang sama.
         const validateTKAQuestion = (q) => {
+            if (isSurveyCharacterItem(q)) return [];
             const issues = [];
             const subjects = ['Bahasa Indonesia','Matematika'];
             const forms = ['single','complex','statement'];
@@ -1932,6 +1936,7 @@ ATURAN WAJIB KERANGKA TKA SD/MI (Perkaban BSKAP No. 047/H/AN/2025):
         // Gerbang deterministik tambahan: struktur wajib tidak boleh "diperbaiki"
         // dengan mengarang kunci atau pembahasan lalu dianggap valid.
         const validateTKAReleaseGate = (q) => {
+            if (isSurveyCharacterItem(q)) return [];
             const issues = [];
             const cleanText = v => String(v ?? '').replace(/<[^>]*>/g,' ').trim();
             if (!q || typeof q !== 'object') return ['Butir bukan objek data yang valid.'];
@@ -1976,6 +1981,7 @@ ATURAN WAJIB KERANGKA TKA SD/MI (Perkaban BSKAP No. 047/H/AN/2025):
         };
 
         const validateAIQuestion = (q) => {
+            if (isSurveyCharacterItem(q)) return [];
             const issues = [...validateTKAQuestion(q)];
             if (q.answerAudit?.status === 'perlu_telaah') issues.push(`Audit kunci belum berhasil: ${q.answerAudit.reason || 'perlu pemeriksaan guru.'}`);
             if (Array.isArray(q.generatorOptionIssues)) issues.push(...q.generatorOptionIssues);
@@ -2066,6 +2072,7 @@ ATURAN WAJIB KERANGKA TKA SD/MI (Perkaban BSKAP No. 047/H/AN/2025):
         // Telaah ahli berbasis AI: dipakai setelah validator lokal. Hasil AI — setiap opsi harus berupa isi jawaban, bukan label huruf tidak
         // boleh menghapus temuan lokal; hanya dapat menambah temuan substantif.
         const validateQuestionWithAI = async (q, index, suppliedApiKey = '') => {
+            if (isSurveyCharacterItem(q)) return { issues: [], aiChecked: false, skipped: true, message: 'Survey Karakter tidak memerlukan validasi kunci jawaban.' };
             let apiKey = String(suppliedApiKey || '').trim() || getTkaAiKey();
             if (!apiKey) {
                 apiKey = window.prompt('Masukkan API Key Gemini sekolah untuk Validasi Ahli TKA. Key hanya disimpan selama sesi browser:');
@@ -3480,9 +3487,10 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
                     alert('Gagal menghapus dari Bank Soal: ' + firebaseErrorText(e));
                 }
             };
-            const validateEditorItem = (q) => validateAIQuestion(q);
+            const validateEditorItem = (q) => isSurveyCharacterItem(q) ? [] : validateAIQuestion(q);
 
             const handleValidateQuestion = async (q, index) => {
+                if (isSurveyCharacterItem(q)) { alert('Survey Karakter tidak memerlukan validasi kunci jawaban.'); return []; }
                 const key = String(editorApiKey || '').trim();
                 if (!key) { alert('Masukkan API Key Gemini pada kolom API Key AI di Editor terlebih dahulu.'); return []; }
                 setTkaAiKey(key);
@@ -3503,6 +3511,7 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
                     const next = {};
                     for (let index=0; index<questions.length; index++) {
                         const q=questions[index];
+                        if (isSurveyCharacterItem(q)) { next[q.id || index] = { issues: [], aiChecked: false, skipped: true, message: 'Survey Karakter tidak memerlukan validasi kunci jawaban.', checkedAt: new Date().toISOString() }; continue; }
                         setValidationProgress({ current: index + 1, total: questions.length });
                         const result=await validateQuestionWithAI(q,index,key);
                         next[q.id || index] = { ...result, issues:result.issues||[], checkedAt:new Date().toISOString() };
@@ -3540,6 +3549,7 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
 
             // Audit substantif kunci dijalankan pada setiap perbaikan, termasuk jika kunci lama cocok secara struktur.
             const auditMissingRepairAnswer = async (q, apiKey) => {
+                if (isSurveyCharacterItem(q)) return q;
                 const type = q.type;
                 if (!['single','complex','statement'].includes(type)) return q;
                 const prompt = `AUDIT KUNCI TKA SD/MI. Kerjakan soal final dari nol dan jangan percaya kunci lama. Periksa setiap opsi/pernyataan satu per satu berdasarkan stimulus, data, dan perhitungan. Bentuk: ${TKA_META.forms[type]}. Soal: ${JSON.stringify(q.text)}. Stimulus: ${JSON.stringify(q.stimulus||'')}. Opsi: ${JSON.stringify(q.options||[])}. Pernyataan: ${JSON.stringify((q.statements||[]).map(x=>x.text))}. Kunci lama: ${JSON.stringify(q.correct??(q.statements||[]).map(x=>x.correct))}. Kembalikan JSON saja: single {"correct":"teks opsi benar persis"}; complex {"correct":["teks opsi benar persis"]}; statement {"statements":[{"correct":true}]} sesuai urutan pernyataan. Jika ambigu atau tidak dapat dibuktikan, kembalikan {"uncertain":true,"reason":"alasan"} dan jangan menebak.`;
@@ -3566,6 +3576,7 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
             // AI diminta mempertahankan maksud butir, memperbaiki hanya bagian yang bermasalah,
             // lalu hasilnya tetap diperiksa ulang oleh validator lokal.
             const repairQuestionWithAI = async (q, index, allowDuringBatch = false) => {
+                if (isSurveyCharacterItem(q)) return q;
                 if (repairingQuestionId || (repairingAll && !allowDuringBatch)) return q;
                 const apiKey = String(editorApiKey || '').trim();
                 if (!apiKey) {
@@ -4175,23 +4186,45 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
         };
         const SurveyGeneratorModal = ({ onCancel, onGenerate }) => {
             const [title, setTitle] = useState('Survey Karakter');
-            const [theme, setTheme] = useState('Kemandirian dan tanggung jawab');
-            const [scale, setScale] = useState('frequency');
+            const [selectedThemes, setSelectedThemes] = useState(['Kemandirian dan tanggung jawab']);
+            const [selectedScales, setSelectedScales] = useState(['frequency']);
             const [count, setCount] = useState(10);
             const [customItems, setCustomItems] = useState('');
             const templates = {
                 'Kemandirian dan tanggung jawab': ['Saya menyelesaikan tugas sekolah sesuai waktu yang ditentukan.','Saya menyiapkan perlengkapan belajar tanpa harus selalu diingatkan.','Saya mengakui kesalahan ketika melakukan kekeliruan.','Saya menjaga barang milik sendiri dan milik bersama.','Saya berusaha menyelesaikan masalah sebelum meminta bantuan.','Saya melaksanakan tugas piket sesuai jadwal.','Saya berani menyampaikan pendapat dengan sopan.','Saya belajar dari pengalaman ketika melakukan kesalahan.'],
                 'Gotong royong dan kepedulian': ['Saya menawarkan bantuan ketika melihat teman mengalami kesulitan.','Saya mau bekerja sama dengan teman yang memiliki pendapat berbeda.','Saya mendengarkan teman ketika mereka berbicara.','Saya ikut menjaga kebersihan lingkungan sekolah.','Saya menghargai hasil kerja kelompok.','Saya berbagi tugas secara adil saat bekerja kelompok.','Saya memperlakukan semua teman dengan hormat.','Saya peduli ketika ada teman yang membutuhkan dukungan.'],
                 'Kejujuran dan integritas': ['Saya menyampaikan sesuatu sesuai dengan keadaan sebenarnya.','Saya mengembalikan barang yang bukan milik saya.','Saya mengerjakan tugas dengan usaha sendiri.','Saya berani mengatakan yang sebenarnya meskipun terasa sulit.','Saya menaati kesepakatan yang telah dibuat bersama.','Saya tidak menyalahkan orang lain atas kesalahan saya.','Saya meminta izin sebelum menggunakan barang milik orang lain.','Saya berusaha konsisten antara perkataan dan tindakan.'],
-                'Disiplin dan kebiasaan positif': ['Saya datang ke sekolah sesuai waktu yang ditentukan.','Saya mengikuti aturan kelas yang telah disepakati.','Saya menjaga ketertiban saat kegiatan belajar berlangsung.','Saya mengatur waktu untuk belajar dan beristirahat.','Saya menyelesaikan kegiatan sesuai urutan yang direncanakan.','Saya menjaga kebersihan ruang kelas setelah digunakan.','Saya tetap berusaha fokus ketika mengerjakan tugas.','Saya menggunakan perangkat digital sesuai aturan.']
+                'Disiplin dan kebiasaan positif': ['Saya datang ke sekolah sesuai waktu yang ditentukan.','Saya mengikuti aturan kelas yang telah disepakati.','Saya menjaga ketertiban saat kegiatan belajar berlangsung.','Saya mengatur waktu untuk belajar dan beristirahat.','Saya menyelesaikan kegiatan sesuai urutan yang direncanakan.','Saya menjaga kebersihan ruang kelas setelah digunakan.','Saya tetap berusaha fokus ketika mengerjakan tugas.','Saya menggunakan perangkat digital sesuai aturan.'],
+                'Tanggung jawab sosial dan kewargaan': ['Saya menghargai hak teman di kelas.','Saya ikut menjaga fasilitas umum di sekolah.','Saya bersedia menjalankan tugas bersama untuk kepentingan kelas.','Saya menghormati perbedaan latar belakang teman.','Saya mematuhi kesepakatan yang dibuat bersama.'],
+                'Hormat dan santun': ['Saya berbicara dengan sopan kepada guru dan teman.','Saya mendengarkan ketika orang lain menyampaikan pendapat.','Saya meminta maaf ketika melakukan kesalahan.','Saya mengucapkan terima kasih ketika menerima bantuan.','Saya menghargai orang yang memiliki pendapat berbeda.'],
+                'Empati dan toleransi': ['Saya mencoba memahami perasaan teman.','Saya tidak mengejek teman yang memiliki kemampuan berbeda.','Saya memberi kesempatan kepada semua teman untuk berpartisipasi.','Saya menghormati kebiasaan teman yang berbeda dari saya.','Saya memperhatikan teman yang tampak membutuhkan bantuan.'],
+                'Percaya diri dan keberanian': ['Saya berani bertanya ketika belum memahami pelajaran.','Saya bersedia menyampaikan ide di depan kelompok.','Saya mencoba kegiatan baru meskipun belum mahir.','Saya menerima masukan untuk memperbaiki diri.','Saya berani menyampaikan pendapat dengan cara yang santun.'],
+                'Kreativitas dan rasa ingin tahu': ['Saya mencari cara lain ketika menghadapi kesulitan.','Saya mengajukan pertanyaan untuk memahami sesuatu.','Saya mencoba mengembangkan ide saat mengerjakan tugas.','Saya tertarik mempelajari hal baru.','Saya menggunakan sumber belajar yang beragam.'],
+                'Kerja sama dan komunikasi': ['Saya membagi tugas kelompok bersama teman.','Saya menyampaikan pendapat dengan jelas dan santun.','Saya memberi kesempatan teman untuk berbicara.','Saya membantu kelompok mencapai kesepakatan.','Saya menyelesaikan perbedaan pendapat melalui diskusi.'],
+                'Peduli lingkungan': ['Saya membuang sampah pada tempatnya.','Saya menghemat penggunaan air dan listrik.','Saya menjaga tanaman di lingkungan sekolah.','Saya menggunakan barang seperlunya untuk mengurangi sampah.','Saya ikut menjaga kebersihan kelas dan halaman sekolah.'],
+                'Ketangguhan dan pengelolaan diri': ['Saya tetap berusaha ketika tugas terasa sulit.','Saya berusaha menenangkan diri saat menghadapi masalah.','Saya dapat menerima hasil yang belum sesuai harapan.','Saya mencoba memperbaiki pekerjaan setelah mendapat masukan.','Saya meminta bantuan dengan cara yang tepat ketika diperlukan.'],
+                'Literasi digital dan tanggung jawab bermedia': ['Saya menggunakan perangkat digital sesuai aturan.','Saya menjaga informasi pribadi saat menggunakan internet.','Saya memeriksa kebenaran informasi sebelum membagikannya.','Saya berkomunikasi dengan sopan di ruang digital.','Saya menggunakan teknologi untuk kegiatan yang bermanfaat.']
             };
+            const themeNames = Object.keys(templates);
+            const scaleNames = Object.keys(SURVEY_SCALES);
+            const scaleLabels = {frequency:'Selalu – Sering – Kadang-kadang – Tidak Pernah',suitability:'Sangat Tidak Sesuai – Tidak Sesuai – Sesuai – Sangat Sesuai',willingness:'Tidak Pernah Bersedia – Kadang-kadang Bersedia – Selalu Bersedia',agreement:'Tidak Setuju – Kurang Setuju – Setuju – Sangat Setuju'};
+            const toggle = (list, value, setter) => setter(list.includes(value) ? list.filter(x=>x!==value) : [...list,value]);
             const generate = () => {
                 const custom = customItems.split(/\n+/).map(x=>x.trim()).filter(Boolean);
-                const pool = custom.length ? custom : (templates[theme] || templates['Kemandirian dan tanggung jawab']);
-                const items = Array.from({length:Math.max(1,Math.min(40,Number(count)||10))},(_,i)=>pool[i%pool.length]);
-                onGenerate({ title: title.trim() || 'Survey Karakter', theme, scale, questions: items.map((text,i)=>({id:`survey_${Date.now()}_${i}`, type:'survey', subject:'Survey Karakter', element:theme, text, options:SURVEY_SCALES[scale], surveyScale:scale, questionForm:'Pernyataan Survey Karakter'})) });
+                const themes = selectedThemes.length ? selectedThemes : [themeNames[0]];
+                const scales = selectedScales.length ? selectedScales : ['frequency'];
+                const pool = custom.length ? custom.map((text,i)=>({text,theme:'Pernyataan guru'})) : themes.flatMap(theme=>templates[theme].map(text=>({text,theme})));
+                const total = Math.max(1,Math.min(100,Number(count)||10));
+                const items = Array.from({length:total},(_,i)=>{
+                    const entry=pool[i%pool.length]; const scale=scales[i%scales.length];
+                    return {id:`survey_${Date.now()}_${i}`,type:'survey',subject:'Survey Karakter',element:entry.theme,text:entry.text,options:SURVEY_SCALES[scale],surveyScale:scale,questionForm:'Pernyataan Survey Karakter'};
+                });
+                onGenerate({title:title.trim()||'Survey Karakter',theme:themes.length===themeNames.length?'Semua Tema':themes.join(', '),scale:scales.length===scaleNames.length?'Semua Skala':scales.join(', '),questions:items});
             };
-            return <div className="fixed inset-0 z-[90] bg-black/50 flex items-center justify-center p-4"><div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[92vh] overflow-y-auto"><div className="p-5 border-b"><h3 className="text-xl font-extrabold text-gray-800">🧭 Generator Survey Karakter</h3><p className="text-sm text-gray-500">Buat pernyataan untuk mengetahui respons siswa. Tidak ada kunci jawaban dan tidak menghasilkan skor.</p></div><div className="p-5 space-y-4"><label className="block text-sm font-bold">Judul paket<input value={title} onChange={e=>setTitle(e.target.value)} className="mt-1 w-full p-2 border rounded-lg"/></label><label className="block text-sm font-bold">Tema karakter<select value={theme} onChange={e=>setTheme(e.target.value)} className="mt-1 w-full p-2 border rounded-lg">{Object.keys(templates).map(x=><option key={x}>{x}</option>)}</select></label><label className="block text-sm font-bold">Skala respons<select value={scale} onChange={e=>setScale(e.target.value)} className="mt-1 w-full p-2 border rounded-lg"><option value="frequency">Selalu – Sering – Kadang-kadang – Tidak Pernah</option><option value="suitability">Sangat Tidak Sesuai – Tidak Sesuai – Sesuai – Sangat Sesuai</option><option value="willingness">Tidak Pernah Bersedia – Kadang-kadang Bersedia – Selalu Bersedia</option><option value="agreement">Tidak Setuju – Kurang Setuju – Setuju – Sangat Setuju</option></select><span className="block text-xs text-gray-500 mt-1">{SURVEY_SCALES[scale].join(' · ')}</span></label><label className="block text-sm font-bold">Jumlah pernyataan<input type="number" min="1" max="40" value={count} onChange={e=>setCount(e.target.value)} className="mt-1 w-full p-2 border rounded-lg"/></label><label className="block text-sm font-bold">Pernyataan khusus (opsional, satu per baris)<textarea value={customItems} onChange={e=>setCustomItems(e.target.value)} rows="4" placeholder="Isi jika ingin menggunakan pernyataan buatan sendiri. Jika kosong, sistem memakai bank pernyataan sesuai tema." className="mt-1 w-full p-2 border rounded-lg"/></label><div className="p-3 rounded-lg bg-amber-50 text-amber-800 text-xs">Hasil survei bersifat deskriptif. Guru melihat jawaban siswa, bukan nilai, peringkat, atau label karakter otomatis.</div></div><div className="p-5 border-t flex justify-end gap-2"><button onClick={onCancel} className="px-4 py-2 rounded-lg border">Batal</button><button onClick={generate} className="px-4 py-2 rounded-lg bg-indigo-600 text-white font-bold">Buat Survey</button></div></div></div>;
+            return <div className="fixed inset-0 z-[90] bg-black/50 flex items-center justify-center p-4"><div className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[92vh] overflow-y-auto"><div className="p-5 border-b"><h3 className="text-xl font-extrabold text-gray-800">🧭 Generator Survey Karakter</h3><p className="text-sm text-gray-500">Pilih satu, beberapa, atau semua tema dan skala. Tidak ada kunci jawaban dan tidak menghasilkan skor.</p></div><div className="p-5 space-y-4"><label className="block text-sm font-bold">Judul paket<input value={title} onChange={e=>setTitle(e.target.value)} className="mt-1 w-full p-2 border rounded-lg"/></label>
+                <section className="border rounded-xl p-3"><div className="flex items-center justify-between gap-2 mb-2"><h4 className="font-bold text-sm">Tema karakter</h4><button type="button" onClick={()=>setSelectedThemes(selectedThemes.length===themeNames.length?[]:[...themeNames])} className="text-xs font-bold text-violet-700">{selectedThemes.length===themeNames.length?'Batalkan semua':'Pilih semua tema'}</button></div><div className="grid grid-cols-1 sm:grid-cols-2 gap-2">{themeNames.map(x=><label key={x} className="flex items-start gap-2 text-sm"><input type="checkbox" checked={selectedThemes.includes(x)} onChange={()=>toggle(selectedThemes,x,setSelectedThemes)} className="mt-1"/><span>{x}</span></label>)}</div></section>
+                <section className="border rounded-xl p-3"><div className="flex items-center justify-between gap-2 mb-2"><h4 className="font-bold text-sm">Skala respons</h4><button type="button" onClick={()=>setSelectedScales(selectedScales.length===scaleNames.length?[]:[...scaleNames])} className="text-xs font-bold text-violet-700">{selectedScales.length===scaleNames.length?'Batalkan semua':'Pilih semua skala'}</button></div><div className="space-y-2">{scaleNames.map(x=><label key={x} className="flex items-start gap-2 text-sm"><input type="checkbox" checked={selectedScales.includes(x)} onChange={()=>toggle(selectedScales,x,setSelectedScales)} className="mt-1"/><span><b>{scaleLabels[x]}</b></span></label>)}</div><p className="text-xs text-gray-500 mt-2">Jika beberapa skala dipilih, sistem membagikannya bergiliran pada pernyataan yang berbeda. Setiap pernyataan hanya memiliki satu skala.</p></section>
+                <label className="block text-sm font-bold">Jumlah pernyataan<input type="number" min="1" max="100" value={count} onChange={e=>setCount(e.target.value)} className="mt-1 w-full p-2 border rounded-lg"/></label><label className="block text-sm font-bold">Pernyataan khusus (opsional, satu per baris)<textarea value={customItems} onChange={e=>setCustomItems(e.target.value)} rows="4" placeholder="Jika diisi, pernyataan buatan guru digunakan. Tema akan tercatat sebagai Pernyataan guru." className="mt-1 w-full p-2 border rounded-lg"/></label><div className="p-3 rounded-lg bg-amber-50 text-amber-800 text-xs">Hasil survei bersifat deskriptif. Guru melihat jawaban siswa, bukan nilai, peringkat, atau label karakter otomatis. Generator ini memakai bank pernyataan bawaan HTML dan tidak membutuhkan API key.</div></div><div className="p-5 border-t flex justify-end gap-2"><button onClick={onCancel} className="px-4 py-2 rounded-lg border">Batal</button><button onClick={generate} disabled={!selectedThemes.length||!selectedScales.length} className="px-4 py-2 rounded-lg bg-indigo-600 text-white font-bold disabled:opacity-50">Buat Survey</button></div></div></div>;
         };
 
         const StudentPortal = ({ onRead, onTryout, onBack }) => (
