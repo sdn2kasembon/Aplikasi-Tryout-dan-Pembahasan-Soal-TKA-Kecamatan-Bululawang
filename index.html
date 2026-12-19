@@ -566,6 +566,41 @@
             document.body.removeChild(link);
         };
 
+        // Unduh rekap Survey Karakter: satu baris per siswa, satu kolom per pernyataan.
+        const downloadSurveyExcel = (data, title = "Hasil_Survey_Karakter") => {
+            if (!Array.isArray(data) || data.length === 0) { alert("Belum ada jawaban Survey Karakter yang masuk."); return; }
+            const esc = value => String(value ?? '-').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+            const questionMap = new Map();
+            data.forEach(student => (student.surveyResponses || []).forEach(item => {
+                const key = String(item.questionNo ?? questionMap.size + 1);
+                if (!questionMap.has(key)) questionMap.set(key, item.question || `Pernyataan ${key}`);
+            }));
+            const questions = [...questionMap.entries()].sort((a,b) => Number(a[0])-Number(b[0]));
+            if (!questions.length) { alert("Rincian pernyataan tidak ditemukan pada hasil survei ini."); return; }
+            const palette = {
+                'Selalu':'#c6efce','Sering':'#d9ead3','Kadang-kadang':'#fff2cc','Tidak Pernah':'#f4cccc',
+                'Sangat Tidak Sesuai':'#f4cccc','Tidak Sesuai':'#fce4d6','Sesuai':'#d9ead3','Sangat Sesuai':'#c6efce',
+                'Tidak Pernah Bersedia':'#f4cccc','Kadang-kadang Bersedia':'#fff2cc','Selalu Bersedia':'#c6efce',
+                'Tidak Setuju':'#f4cccc','Kurang Setuju':'#fce4d6','Setuju':'#d9ead3','Sangat Setuju':'#c6efce',
+                'Tidak dijawab':'#e5e7eb'
+            };
+            const headers = ['No','Nama Siswa','Asal Sekolah','Kabupaten/Kota','Provinsi','NISN','Jenis Kelamin','Tanggal Pengisian', ...questions.map(([no,q]) => `${no}. ${q}`)];
+            let html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"><style>table{border-collapse:collapse}th,td{border:1px solid #777;padding:6px}th{background:#7030a0;color:#fff;text-align:center;font-weight:bold}.meta{background:#f3f4f6}</style></head><body><table><thead><tr>${headers.map(h=>`<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>`;
+            data.slice().sort((a,b)=>String(a.studentName||'').localeCompare(String(b.studentName||''),'id')).forEach((student,index)=>{
+                const responseMap = new Map((student.surveyResponses || []).map(item=>[String(item.questionNo), item.response || 'Tidak dijawab']));
+                const submitted = student.submittedAt ? new Date(student.submittedAt).toLocaleString('id-ID') : '-';
+                const meta = [index+1,student.studentName||student.fullName||student.name||'-',student.school||'-',student.regency||'-',student.province||'-',student.nisn||'-',student.gender||'-',submitted];
+                html += '<tr>' + meta.map(v=>`<td class="meta">${esc(v)}</td>`).join('');
+                questions.forEach(([no])=>{ const answer=responseMap.get(no)||'Tidak dijawab'; const color=palette[answer]||'#e9d5ff'; html += `<td style="background-color:${color};font-weight:bold;text-align:center">${esc(answer)}</td>`; });
+                html += '</tr>';
+            });
+            html += '</tbody></table><p>Keterangan warna: hijau = respons positif/tinggi; kuning = respons tengah; merah muda = respons rendah/tidak setuju. Warna hanya pembeda visual, bukan skor atau penilaian karakter.</p></body></html>';
+            const blob = new Blob(['\ufeff',html],{type:'application/vnd.ms-excel;charset=utf-8'});
+            const url=URL.createObjectURL(blob), link=document.createElement('a'); link.href=url;
+            const safeTitle=String(title).replace(/[\\/?%*:|"<>]/g,'-'); link.download=`Hasil_Survey_Karakter_${safeTitle}_${new Date().toISOString().slice(0,10)}.xls`;
+            document.body.appendChild(link); link.click(); document.body.removeChild(link); setTimeout(()=>URL.revokeObjectURL(url),1000);
+        };
+
         // ============================================================
         // UNDUH ANALISIS HASIL NILAI PER BUTIR SOAL
         // ============================================================
@@ -1942,6 +1977,7 @@ ATURAN WAJIB KERANGKA TKA SD/MI (Perkaban BSKAP No. 047/H/AN/2025):
 
         const validateAIQuestion = (q) => {
             const issues = [...validateTKAQuestion(q)];
+            if (q.answerAudit?.status === 'perlu_telaah') issues.push(`Audit kunci belum berhasil: ${q.answerAudit.reason || 'perlu pemeriksaan guru.'}`);
             if (Array.isArray(q.generatorOptionIssues)) issues.push(...q.generatorOptionIssues);
             // Telaah substantif lokal: tidak cukup hanya memeriksa struktur JSON.
             // Pemeriksaan ini mencari indikasi soal ambigu, kunci tidak didukung,
@@ -3101,6 +3137,9 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
             const [showEditorApiKey, setShowEditorApiKey] = useState(false);
 
             const [savedExams, setSavedExams] = useState([]);
+            const [bankSyncStatus, setBankSyncStatus] = useState('Memuat Bank Soal...');
+            const [bankSyncError, setBankSyncError] = useState('');
+            const [bankRefreshing, setBankRefreshing] = useState(false);
             const [activeExam, setActiveExam] = useState(null);
             const [activeExams, setActiveExams] = useState([]);
             const bankCacheKey = user ? `tka_bank_cache_${appId}_${user.uid}` : '';
@@ -3116,19 +3155,44 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
                 if (!bankCacheKey) return;
                 try { localStorage.setItem(bankCacheKey, JSON.stringify(items || [])); } catch (e) { console.warn('Bank cache tidak dapat disimpan:', e); }
             };
-            const mergeBankCache = (cloudItems) => {
-                const cloud = Array.isArray(cloudItems) ? cloudItems : [];
-                // Pertahankan paket localOnly yang belum berhasil diunggah.
-                // Data cloud menjadi sumber utama untuk ID yang sama.
+            const mergeBankCache = (cloudItems, serverConfirmed = false) => {
+                const cloud = (Array.isArray(cloudItems) ? cloudItems : []).map(item => ({
+                    ...item, id: String(item.id), title: String(item.title || 'Paket Soal tanpa judul'),
+                    duration: Number(item.duration) || 60,
+                    questions: Array.isArray(item.questions) ? item.questions : [],
+                    lastModified: item.lastModified || item.updatedAt || item.createdAt || 'Tanggal tidak tercatat'
+                }));
+                const cache = readBankCache();
                 const cloudIds = new Set(cloud.map(item => String(item.id)));
-                const pendingLocal = readBankCache().filter(item => item?.localOnly && !cloudIds.has(String(item.id)));
-                const merged = [...cloud, ...pendingLocal];
+                // Snapshot cache/offline tidak boleh menimpa daftar lama. Hanya snapshot server
+                // yang sudah terkonfirmasi boleh menjadi daftar cloud utama.
+                const retained = cache.filter(item => item && item.id != null && !cloudIds.has(String(item.id)) &&
+                    (!serverConfirmed || item.localOnly));
+                const merged = [...cloud, ...retained];
                 writeBankCache(merged);
                 setSavedExams(merged);
+            };
+
+            const refreshBankFromCloud = async () => {
+                if (!user || bankRefreshing) return;
+                setBankRefreshing(true); setBankSyncError(''); setBankSyncStatus('Memeriksa data langsung dari server...');
+                try {
+                    const bankRef = collection(db, 'artifacts', appId, 'users', user.uid, 'exams');
+                    const snapshot = await getDocs(bankRef);
+                    const cloudItems = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+                    mergeBankCache(cloudItems, true);
+                    setBankSyncStatus(`${cloudItems.length} paket ditemukan di penyimpanan cloud.`);
+                    if (!cloudItems.length && readBankCache().length) setBankSyncStatus('Cloud belum mengembalikan paket. Cadangan lokal tetap ditampilkan.');
+                } catch (e) {
+                    console.error('Refresh Bank Soal gagal:', e);
+                    setBankSyncError(firebaseErrorText(e));
+                    setBankSyncStatus('Tidak dapat memastikan data cloud. Data cadangan tidak dihapus.');
+                } finally { setBankRefreshing(false); }
             };
             const [results, setResults] = useState([]);
             const [isGeneratorOpen, setIsGeneratorOpen] = useState(false);
             const [isTryoutGeneratorOpen, setIsTryoutGeneratorOpen] = useState(false);
+            const [isSurveyGeneratorOpen, setIsSurveyGeneratorOpen] = useState(false);
 
             useEffect(() => {
                 if (!user) return;
@@ -3139,14 +3203,18 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
                 if (cachedBank.length) setSavedExams(cachedBank);
 
                 const qExams = query(collection(db, 'artifacts', appId, 'users', user.uid, 'exams'));
-                const unsubExams = onSnapshot(qExams, (snapshot) => {
+                const unsubExams = onSnapshot(qExams, { includeMetadataChanges: true }, (snapshot) => {
                     const cloudItems = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
-                    mergeBankCache(cloudItems);
+                    const serverConfirmed = !snapshot.metadata.fromCache;
+                    mergeBankCache(cloudItems, serverConfirmed);
+                    setBankSyncStatus(serverConfirmed ? `${cloudItems.length} paket tersinkron dari cloud.` : 'Menampilkan data tersimpan; menunggu konfirmasi server...');
+                    if (serverConfirmed) setBankSyncError('');
                 }, (e) => {
                     console.error("Exams Fetch Error:", e);
-                    // Jangan mengosongkan state ketika Firestore gagal membaca. Pertahankan cache yang sudah ada.
                     const fallback = readBankCache();
                     if (fallback.length) setSavedExams(fallback);
+                    setBankSyncStatus('Koneksi cloud bermasalah. Cadangan lokal dipertahankan.');
+                    setBankSyncError(firebaseErrorText(e));
                 });
                 
                 // 2. Ambil SEMUA ujian aktif milik guru yang sedang login.
@@ -3265,13 +3333,17 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
                             45000
                         ))
                     ]);
+                    const verifiedRef = currentExamId && !String(currentExamId).startsWith('local-')
+                        ? doc(db, 'artifacts', appId, 'users', user.uid, 'exams', currentExamId)
+                        : doc(db, 'artifacts', appId, 'users', user.uid, 'exams', writeResult.id);
+                    const verifiedSnapshot = await getDoc(verifiedRef);
+                    if (!verifiedSnapshot.exists()) throw new Error('Data belum dapat diverifikasi dari cloud. Salinan Editor dipertahankan; periksa koneksi lalu coba sinkronkan kembali.');
                     if (currentExamId && !String(currentExamId).startsWith('local-')) {
                         savedItem = { id: currentExamId, ...editorExamData };
                     } else {
                         setCurrentExamId(writeResult.id);
                         savedItem = { id: writeResult.id, ...editorExamData };
                     }
-
                     setSavingBankMessage('Memperbarui daftar Bank Soal...');
                     const existing = readBankCache().filter(x => String(x.id) !== String(savedItem.id));
                     const updatedBank = [...existing, savedItem];
@@ -3318,7 +3390,8 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
             const makeToken = () => Math.random().toString(36).slice(2, 8).toUpperCase();
 
             const publishExam = async () => {
-                const validation = getQuestionValidation(questions);
+                const isSurveyPackage = questions.length > 0 && questions.every(q => q.type === 'survey');
+                const validation = isSurveyPackage ? [] : getQuestionValidation(questions);
                 if (validation.length) return alert('Ujian belum dapat diterbitkan karena ada butir yang belum memenuhi kontrol TKA:\n\n' + validation.slice(0,12).join('\n'));
                 if (!examTitle.trim()) return alert("Gagal Menerbitkan: Judul Ujian tidak boleh kosong.");
                 if (questions.length === 0) return alert("Gagal Menerbitkan: Anda belum menambahkan soal satupun.");
@@ -3341,6 +3414,7 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
                     const cloudQuestions = await externalizeExamImages(editorQuestions, user.uid, `published-${token}`);
                     const examData = {
                         title: examTitle.trim(),
+                        examType: isSurveyPackage ? 'survey_karakter' : 'tryout_tka',
                         duration: Number(examDuration) || 60,
                         questions: cloudQuestions,
                         token,
@@ -3464,31 +3538,26 @@ Kembalikan HANYA JSON valid berupa array tepat ${totalCount} objek. Skema: id,bl
                 return { ...q, type, subject, element, cognitiveLevel, thinkingProcess, itemType, questionForm: form, bentukSoal: form, form, options, statements, ...(type === 'complex' ? {correct} : type === 'single' ? {correct} : {}), stimulus: typeof q.stimulus === 'string' ? q.stimulus : '', explanation: typeof q.explanation === 'string' ? q.explanation : '' };
             };
 
-            // Audit kunci hanya dijalankan bila kunci kosong/tidak cocok. Ini membuat
-            // perbaikan tetap cepat, tetapi tidak membiarkan jawaban kosong masuk Editor.
+            // Audit substantif kunci dijalankan pada setiap perbaikan, termasuk jika kunci lama cocok secara struktur.
             const auditMissingRepairAnswer = async (q, apiKey) => {
                 const type = q.type;
-                const needsAudit = type === 'single'
-                    ? !q.correct || !Array.isArray(q.options) || q.options.filter(x=>String(x||'').trim()).length < 4 || !q.options.some(o=>String(o).trim() === String(q.correct).trim())
-                    : type === 'complex'
-                        ? !Array.isArray(q.options) || q.options.filter(x=>String(x||'').trim()).length < 3 || !Array.isArray(q.correct) || q.correct.length < 2 || !q.correct.every(k=>q.options.includes(k))
-                        : false;
-                if (!needsAudit) return q;
-                const prompt = `AUDIT JAWABAN TKA SD/MI. Kerjakan soal final sendiri, jangan mempercayai kunci lama. Bentuk soal: ${TKA_META.forms[type]}. Level kognitif: ${q.cognitiveLevel}. Soal: ${JSON.stringify(q.text)}. Stimulus: ${JSON.stringify(q.stimulus||'')}. Opsi: ${JSON.stringify(q.options||[])}. Kunci saat ini: ${JSON.stringify(q.correct??'')}. Untuk single kembalikan {"correct":"teks opsi yang benar"}; untuk complex kembalikan {"correct":["minimal dua opsi benar"]}. HANYA JSON.`;
+                if (!['single','complex','statement'].includes(type)) return q;
+                const prompt = `AUDIT KUNCI TKA SD/MI. Kerjakan soal final dari nol dan jangan percaya kunci lama. Periksa setiap opsi/pernyataan satu per satu berdasarkan stimulus, data, dan perhitungan. Bentuk: ${TKA_META.forms[type]}. Soal: ${JSON.stringify(q.text)}. Stimulus: ${JSON.stringify(q.stimulus||'')}. Opsi: ${JSON.stringify(q.options||[])}. Pernyataan: ${JSON.stringify((q.statements||[]).map(x=>x.text))}. Kunci lama: ${JSON.stringify(q.correct??(q.statements||[]).map(x=>x.correct))}. Kembalikan JSON saja: single {"correct":"teks opsi benar persis"}; complex {"correct":["teks opsi benar persis"]}; statement {"statements":[{"correct":true}]} sesuai urutan pernyataan. Jika ambigu atau tidak dapat dibuktikan, kembalikan {"uncertain":true,"reason":"alasan"} dan jangan menebak.`;
                 const models=['gemini-3.8-flash','gemini-3.7-flash','gemini-3.6-flash','gemini-3.5-flash-lite'];
                 for(const model of models){
                     try{
                         const url=TKA_AI_BACKEND_URL?TKA_AI_BACKEND_URL:`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
-                        const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{responseMimeType:'application/json',temperature:0,maxOutputTokens:800}})});
-                        const data=await res.json().catch(()=>({}));
-                        if(!res.ok) continue;
+                        const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{responseMimeType:'application/json',temperature:0,maxOutputTokens:1200}})});
+                        const data=await res.json().catch(()=>({})); if(!res.ok) continue;
                         const raw=data.candidates?.[0]?.content?.parts?.map(x=>x.text||'').join('')||'';
                         const result=JSON.parse(raw.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim());
-                        if(type==='single' && typeof result.correct==='string' && q.options.includes(result.correct)) return {...q,correct:result.correct};
-                        if(type==='complex' && Array.isArray(result.correct)){ const valid=[...new Set(result.correct.filter(x=>q.options.includes(x)))]; if(valid.length>=2) return {...q,correct:valid}; }
+                        if(result.uncertain) return {...q,answerAudit:{status:'perlu_telaah',reason:String(result.reason||'Kunci tidak dapat dipastikan otomatis.')}};
+                        if(type==='single' && typeof result.correct==='string' && q.options.includes(result.correct)) return {...q,correct:result.correct,answerAudit:{status:'diaudit_ai'}};
+                        if(type==='complex' && Array.isArray(result.correct)){ const valid=[...new Set(result.correct.filter(x=>q.options.includes(x)))]; if(valid.length>=2) return {...q,correct:valid,answerAudit:{status:'diaudit_ai'}}; }
+                        if(type==='statement' && Array.isArray(result.statements) && result.statements.length===q.statements.length && result.statements.every(x=>typeof x.correct==='boolean')) return {...q,statements:q.statements.map((st,i)=>({...st,correct:result.statements[i].correct})),answerAudit:{status:'diaudit_ai'}};
                     }catch(e){}
                 }
-                return q;
+                return {...q,answerAudit:{status:'perlu_telaah',reason:'Audit AI tidak berhasil. Kunci lama tidak boleh dianggap telah diverifikasi.'}};
             };
 
             // Perbaikan berbasis AI Gemini dengan acuan Kerangka TKA SD/MI:
@@ -3791,6 +3860,7 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                     }} onCancel={() => setIsEditorOpen(false)} />)}
                     <nav className="bg-indigo-700 text-white p-4 shadow-md flex justify-between items-center sticky top-0 z-20"><div className="flex items-center gap-4"><h1 className="font-bold text-xl flex items-center gap-2"><School /> Dashboard Guru <span className="text-xs bg-indigo-800 px-2 py-1 rounded font-normal ml-2 hidden md:inline-block">{user.email}</span></h1><div className="hidden lg:flex flex-col text-[11px] font-bold leading-tight max-w-[430px]" style={{color:"#FFD700"}}><span>Aplikasi ini dikembangkan oleh <a href="https://www.facebook.com/umar.maksum.56" target="_blank" rel="noopener noreferrer" style={{color:"#FFD700", textDecoration:"none"}}>Umar Maksum</a>.</span><span>Aplikasi ini tidak diperjualbelikan. Saran dan pertanyaan disampaikan ke: <a href="https://www.facebook.com/umar.maksum.56" target="_blank" rel="noopener noreferrer" style={{color:"#FFD700", textDecoration:"none"}}>https://www.facebook.com/umar.maksum.56</a></span></div></div><div className="flex gap-3"><button onClick={() => setDashboardView('editor')} className={`px-3 py-1 rounded text-sm font-bold transition ${dashboardView === 'editor' ? 'bg-white text-indigo-700' : 'bg-indigo-800 text-indigo-200 hover:bg-indigo-600'}`}>Editor Soal</button><button onClick={() => setDashboardView('bank')} className={`px-3 py-1 rounded text-sm font-bold transition ${dashboardView === 'bank' ? 'bg-white text-indigo-700' : 'bg-indigo-800 text-indigo-200 hover:bg-indigo-600'}`}>Bank Soal</button><button onClick={() => setDashboardView('results')} className={`px-3 py-1 rounded text-sm font-bold transition ${dashboardView === 'results' ? 'bg-white text-indigo-700' : 'bg-indigo-800 text-indigo-200 hover:bg-indigo-600'}`}>Hasil & Nilai</button><button onClick={onLogout} className="flex items-center gap-1 bg-red-600 px-3 py-1 rounded hover:bg-red-700 text-sm ml-4"><LogOut size={16}/> Keluar</button></div></nav>
                     <main className="max-w-6xl mx-auto p-6 space-y-6">
+                        {isSurveyGeneratorOpen && <SurveyGeneratorModal onCancel={() => setIsSurveyGeneratorOpen(false)} onGenerate={(pack) => { if (questions.length && !window.confirm('Editor berisi soal. Ganti dengan paket Survey Karakter baru?')) return; setExamTitle(pack.title); setExamDuration(60); setQuestions(pack.questions); setCurrentExamId(null); setIsSurveyGeneratorOpen(false); setDashboardView('editor');  }} />}
                         {dashboardView === 'editor' && (
                             <div className="space-y-6">
                                 <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-200"><h2 className="text-lg font-semibold mb-4 text-gray-700">Status Publikasi</h2>{activeExams.length > 0 ? (<div className="space-y-3">{activeExams.map(exam => (<div key={exam.token || exam.id} className="bg-green-50 border border-green-200 rounded-lg p-4 flex flex-col md:flex-row md:justify-between md:items-center gap-3"><div><p className="font-bold text-green-800 text-lg">{exam.title || 'Tanpa Judul'}</p><p className="text-sm text-green-700 mt-1">Token: <span className="font-mono font-bold">{exam.token}</span> | {(exam.questions || []).length} Soal</p><p className="text-xs text-green-700 mt-1">Dipublikasikan: {exam.publishedAt ? new Date(exam.publishedAt).toLocaleString('id-ID') : 'Tanggal tidak tersedia'}</p></div><button onClick={() => { setActiveExam(exam); setShowCloseConfirm(true); }} className="bg-red-500 text-white px-4 py-2 rounded hover:bg-red-600 text-sm font-bold">Tutup Ujian</button></div>))}</div>) : (<div className="bg-gray-100 border border-gray-200 rounded-lg p-4 text-center text-gray-500">Belum ada ujian aktif. Klik "Terbitkan Token" untuk memulai sesi ujian.</div>)}</div>
@@ -3802,7 +3872,7 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                             <p className="text-sm text-gray-500">Buat paket soal baru atau edit dari Bank Soal.</p>
                                         </div>
                                         <div className="flex gap-2">
-                                            <button onClick={() => setIsGeneratorOpen(true)} className="text-sm bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded flex items-center gap-2 font-bold">⚙️ Generate Soal</button><button onClick={() => setIsTryoutGeneratorOpen(true)} className="text-sm bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-2 rounded flex items-center gap-2 font-bold">📝 Generate Tryout TKA</button><button onClick={loadTemplate} className="text-sm bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded flex items-center gap-2"><Layers size={16}/> Template TKA</button>
+                                            <button onClick={() => setIsGeneratorOpen(true)} className="text-sm bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded flex items-center gap-2 font-bold">⚙️ Generate Soal</button><button onClick={() => setIsSurveyGeneratorOpen(true)} className="text-sm bg-violet-600 hover:bg-violet-700 text-white px-3 py-2 rounded flex items-center gap-2 font-bold">🧭 Generate Survey Karakter</button><button onClick={() => setIsTryoutGeneratorOpen(true)} className="text-sm bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-2 rounded flex items-center gap-2 font-bold">📝 Generate Tryout TKA</button><button onClick={loadTemplate} className="text-sm bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded flex items-center gap-2"><Layers size={16}/> Template TKA</button>
                                             <button type="button" onClick={handleSaveToBank} disabled={savingToBank} title={savingBankMessage || "Simpan ke Bank Soal"} className="text-sm bg-blue-100 hover:bg-blue-200 disabled:opacity-60 disabled:cursor-wait text-blue-700 px-3 py-2 rounded flex items-center gap-2 font-bold">{savingToBank ? <><Loader2 size={16} className="animate-spin"/> {savingBankMessage || "Menyimpan..."}</> : <><Save size={16}/> Simpan ke Bank Soal</>}</button><button onClick={() => downloadWordQuestions(questions, examTitle.trim() || 'TKA_SD')} disabled={!questions.length} className="text-sm bg-purple-100 hover:bg-purple-200 text-purple-700 disabled:opacity-50 disabled:cursor-not-allowed px-3 py-2 rounded flex items-center gap-2 font-bold"><FileText size={16}/> Unduh Word + Kisi-Kisi</button>
                                         </div>
                                     </div>
@@ -3870,7 +3940,7 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                                 </div>
                                             )}
 
-                                            <div className="px-4 py-2 bg-amber-50 border-b border-amber-100 text-xs text-amber-900">
+                                            <div className="px-4 py-2 bg-amber-50 border-b border-amber-100 text-xs text-amber-900" style={{display: questions.some(q => q.type === 'survey') && questions.every(q => q.type === 'survey') ? 'none' : 'block'}}>
                                                 <b>Editor TKA SD/MI:</b> tombol <b>Validasi</b> melakukan pemeriksaan teknis + telaah substantif TKA dengan AI Gemini, termasuk penanda risiko akurasi fakta pada bacaan; tombol <b>Perbaikan</b> memperbaiki temuan tersebut lalu soal divalidasi ulang. Khusus bacaan nonfiksi, pastikan klaim sains, kesehatan/gizi, sejarah/budaya, hewan/tumbuhan, angka perbandingan, dan kata-kata mutlak telah diperiksa. Perbaikan AI tidak menggantikan peninjauan guru terhadap fakta, bahasa, dan kesesuaian tujuan pembelajaran.
                                             </div>
                                             <div className="p-3 bg-white border-b space-y-3">
@@ -3879,6 +3949,7 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                           <button onClick={() => { setEditorSubjectFilter('Semua'); setEditorTitleFilter('Semua Judul'); }} className={`px-3 py-1.5 rounded-full text-xs font-bold border transition ${editorSubjectFilter === 'Semua' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'}`}>Semua ({questions.length})</button>
                                           <button onClick={() => { setEditorSubjectFilter('Bahasa Indonesia'); setEditorTitleFilter('Semua Judul'); }} className={`px-3 py-1.5 rounded-full text-xs font-bold border transition ${editorSubjectFilter === 'Bahasa Indonesia' ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-blue-700 border-blue-200 hover:bg-blue-50'}`}>Bahasa Indonesia ({questions.filter(q => q.subject === 'Bahasa Indonesia').length})</button>
                                           <button onClick={() => { setEditorSubjectFilter('Matematika'); setEditorTitleFilter('Semua Judul'); }} className={`px-3 py-1.5 rounded-full text-xs font-bold border transition ${editorSubjectFilter === 'Matematika' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'}`}>Matematika ({questions.filter(q => q.subject === 'Matematika').length})</button>
+                                          <button onClick={() => { setEditorSubjectFilter('Survey Karakter'); setEditorTitleFilter('Semua Judul'); }} className={`px-3 py-1.5 rounded-full text-xs font-bold border transition ${editorSubjectFilter === 'Survey Karakter' ? 'bg-violet-600 text-white border-violet-600' : 'bg-white text-violet-700 border-violet-200 hover:bg-violet-50'}`}>Survey Karakter ({questions.filter(q => q.type === 'survey').length})</button>
                                       </div>
                                       <div className="flex flex-wrap gap-2 items-center">
                                           <span className="text-sm font-semibold text-gray-600">Judul Soal:</span>
@@ -3901,17 +3972,19 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                   <div className="bg-white divide-y max-h-[500px] overflow-y-auto">
                                                 {(() => {
                                                     const subjectsToShow = editorSubjectFilter === 'Semua'
-                                                        ? ['Bahasa Indonesia', 'Matematika']
+                                                        ? ['Bahasa Indonesia', 'Matematika', 'Survey Karakter']
                                                         : [editorSubjectFilter];
                                                     const renderQuestion = (q, displayNo) => {
-                                                        const validation = getEditorValidation(q, displayNo - 1);
+                                                        const isSurveyItem = q.type === 'survey';
+                                                        const validation = isSurveyItem ? null : getEditorValidation(q, displayNo - 1);
                                                         const isValid = validation && validation.issues.length === 0;
                                                         const isChecked = !!validation;
                                                         return (
                                                         <div key={q.id} className={`p-4 group relative ${isChecked ? (isValid ? 'bg-green-50/50' : 'bg-red-50/60') : 'hover:bg-gray-50'}`}>
                                                             <div className="flex items-center gap-2 mb-2 flex-wrap">
                                                                 <span className="font-bold text-xs bg-gray-200 text-gray-700 px-2 py-0.5 rounded">No. {displayNo}</span>
-                                                                <span className={`font-bold text-xs px-2 py-0.5 rounded uppercase ${q.type === 'single' ? 'bg-blue-100 text-blue-700' : q.type === 'complex' ? 'bg-purple-100 text-purple-700' : 'bg-orange-100 text-orange-700'}`}>{q.type === 'single' ? 'PG Sederhana' : q.type === 'complex' ? 'PGK MCMA' : 'PGK Kategori'}</span>
+                                                                <span className={`font-bold text-xs px-2 py-0.5 rounded uppercase ${isSurveyItem ? 'bg-violet-100 text-violet-700' : q.type === 'single' ? 'bg-blue-100 text-blue-700' : q.type === 'complex' ? 'bg-purple-100 text-purple-700' : 'bg-orange-100 text-orange-700'}`}>{isSurveyItem ? 'SURVEY KARAKTER' : q.type === 'single' ? 'PG Sederhana' : q.type === 'complex' ? 'PGK MCMA' : 'PGK Kategori'}</span>
+                                                                {isSurveyItem && <span className="text-xs px-2 py-0.5 rounded bg-violet-50 text-violet-700">Tanpa skor</span>}
                                                                 {q.cognitiveLevel && <span className="text-xs px-2 py-0.5 rounded bg-yellow-100 text-yellow-800 border border-yellow-200 font-semibold">{q.cognitiveLevel}</span>}
                                                                 {q.itemType && <span className="text-xs px-2 py-0.5 rounded bg-green-100 text-green-700 border border-green-200">{q.itemType}</span>}
                                                                 {isValid && <span className="text-xs px-2 py-0.5 rounded-full bg-green-600 text-white font-extrabold">✓ SIAP DIGUNAKAN</span>}
@@ -3934,7 +4007,7 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                                     let runningNo = 0;
                                                     const sections = subjectsToShow.map(subjectName => {
                                                         const subjectQuestions = questions
-                                                             .filter(q => q.subject === subjectName)
+                                                             .filter(q => subjectName === 'Survey Karakter' ? q.type === 'survey' : q.subject === subjectName)
                                                              .filter(q => editorTitleFilter === 'Semua Judul' || String(q.examTitle || examTitle || 'Tanpa Judul').trim() === editorTitleFilter);
                                                         if (!subjectQuestions.length) return null;
                                                         const titleGroups = subjectQuestions.reduce((groups, q) => {
@@ -3988,7 +4061,7 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                 </div>
                             </div>
                         )}
-                        {dashboardView === 'bank' && (<div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden"><div className="p-6 border-b bg-gray-50"><h2 className="text-lg font-bold text-gray-800 flex items-center gap-2"><FolderOpen size={20}/> Bank Soal Cloud</h2></div><div className="p-6">{savedExams.length === 0 ? (<div className="text-center p-10 text-gray-400"><FileText size={48} className="mx-auto mb-4 opacity-30"/><p>Belum ada paket soal tersimpan.</p><button onClick={() => setDashboardView('editor')} className="text-blue-600 hover:underline mt-2">Buat soal baru sekarang</button></div>) : (<div className="grid grid-cols-1 md:grid-cols-2 gap-4">{savedExams.map((exam) => (<div key={exam.id} className="border rounded-lg p-4 hover:shadow-md transition bg-gray-50 flex flex-col"><div className="mb-3"><h3 className="font-bold text-lg text-gray-800">{exam.title}</h3><p className="text-xs text-gray-500">{exam.questions.length} Soal | {exam.duration} Menit | {exam.lastModified}</p></div><div className="mt-auto flex gap-2 pt-3 border-t"><button onClick={() => handleLoadFromBank(exam)} className="flex-1 bg-blue-600 text-white py-1.5 rounded text-sm font-bold hover:bg-blue-700 flex items-center justify-center gap-1"><Edit3 size={14}/> Edit</button><button onClick={() => handleDeleteFromBank(exam.id)} className="px-3 bg-white border border-red-200 text-red-600 rounded hover:bg-red-50"><Trash2 size={16}/></button></div></div>))}</div>)}</div></div>)}
+                        {dashboardView === 'bank' && (<div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden"><div className="p-6 border-b bg-gray-50 flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold text-gray-800 flex items-center gap-2"><FolderOpen size={20}/> Bank Soal Cloud</h2><p className="text-xs text-gray-500 mt-1">{bankSyncStatus}</p>{bankSyncError && <p className="text-xs text-red-600 mt-1">{bankSyncError}</p>}</div><button type="button" onClick={refreshBankFromCloud} disabled={bankRefreshing} className="px-4 py-2 rounded bg-blue-600 text-white text-sm font-semibold disabled:opacity-60">{bankRefreshing ? 'Memeriksa...' : 'Muat Ulang dari Cloud'}</button></div><div className="p-6">{savedExams.length === 0 ? (<div className="text-center p-10 text-gray-400"><FileText size={48} className="mx-auto mb-4 opacity-30"/><p>Belum ada paket soal tersimpan.</p><button onClick={() => setDashboardView('editor')} className="text-blue-600 hover:underline mt-2">Buat soal baru sekarang</button></div>) : (<div className="grid grid-cols-1 md:grid-cols-2 gap-4">{savedExams.map((exam) => (<div key={exam.id} className="border rounded-lg p-4 hover:shadow-md transition bg-gray-50 flex flex-col"><div className="mb-3"><h3 className="font-bold text-lg text-gray-800">{exam.title}</h3><p className="text-xs text-gray-500">{exam.questions.length} Soal | {exam.duration} Menit | {exam.lastModified}</p></div><div className="mt-auto flex gap-2 pt-3 border-t"><button onClick={() => handleLoadFromBank(exam)} className="flex-1 bg-blue-600 text-white py-1.5 rounded text-sm font-bold hover:bg-blue-700 flex items-center justify-center gap-1"><Edit3 size={14}/> Edit</button><button onClick={() => handleDeleteFromBank(exam.id)} className="px-3 bg-white border border-red-200 text-red-600 rounded hover:bg-red-50"><Trash2 size={16}/></button></div></div>))}</div>)}</div></div>)}
                         {dashboardView === 'results' && (
     <div className="space-y-8">
         <div className="flex justify-between items-center mb-4">
@@ -4019,12 +4092,18 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                         {/* Header Nama Ujian */}
                         <div className="bg-gradient-to-r from-indigo-600 to-blue-500 px-6 py-4 flex justify-between items-center">
                             <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                                <FileText size={20}/> {examTitle}
+                                <FileText size={20}/> {examTitle} {group[0]?.examType === 'survey_karakter' ? '· Survey Karakter (tanpa skor)' : ''}
                                 <span className="ml-2 text-xs bg-white bg-opacity-20 text-white px-2 py-1 rounded-full font-normal">
                                     {group.length} Siswa
                                 </span>
                             </h3>
                             <div className="flex flex-wrap items-center justify-end gap-2">
+                                {group[0]?.examType === 'survey_karakter' ? <button
+                                    onClick={() => downloadSurveyExcel(group, examTitle)}
+                                    className="bg-white text-violet-700 hover:bg-violet-50 px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1"
+                                >
+                                    <Download size={14}/> Unduh Excel Hasil Survey
+                                </button> : <>
                                 <button
                                     onClick={() => downloadAnalysis(group, examTitle)}
                                     className="bg-white text-indigo-700 hover:bg-indigo-50 px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1"
@@ -4037,6 +4116,7 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                 >
                                     <Download size={14}/> Download Excel
                                 </button>
+                                </>}
                                 <button 
                                     onClick={() => handleDeleteResults(group, examTitle)}
                                     className="bg-red-500 text-white hover:bg-red-600 px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1"
@@ -4052,13 +4132,11 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                     <tr>
                                         <th className="px-6 py-3 text-xs font-bold text-gray-500 uppercase">Nama Siswa</th>
                                         <th className="px-6 py-3 text-xs font-bold text-gray-500 uppercase text-center">Sekolah</th>
-                                        <th className="px-6 py-3 text-xs font-bold text-gray-500 uppercase text-center">Benar</th>
-                                        <th className="px-6 py-3 text-xs font-bold text-gray-500 uppercase text-center">Nilai</th>
-                                        <th className="px-6 py-3 text-xs font-bold text-gray-500 uppercase text-center">Kategori</th>
+                                        {group[0]?.examType === 'survey_karakter' ? <th className="px-6 py-3 text-xs font-bold text-gray-500 uppercase text-center">Respons Survey Karakter</th> : <><th className="px-6 py-3 text-xs font-bold text-gray-500 uppercase text-center">Benar</th><th className="px-6 py-3 text-xs font-bold text-gray-500 uppercase text-center">Nilai</th><th className="px-6 py-3 text-xs font-bold text-gray-500 uppercase text-center">Kategori</th></>}
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-gray-100">
-                                    {group.sort((a, b) => b.score - a.score).map((res, i) => {
+                                    {group.slice().sort((a, b) => a.examType === 'survey_karakter' ? String(b.submittedAt || '').localeCompare(String(a.submittedAt || '')) : (b.score || 0) - (a.score || 0)).map((res, i) => {
                                         const category = getScoreCategory(res.score);
                                         return (
                                             <tr key={i} className="hover:bg-gray-50 transition">
@@ -4067,19 +4145,7 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                                     <div className="text-[10px] text-gray-400 font-mono uppercase">{new Date(res.timestamp).toLocaleString('id-ID')}</div>
                                                 </td>
                                                 <td className="px-6 py-4 text-center text-sm text-gray-600">{res.school || '-'}</td>
-                                                <td className="px-6 py-4 text-center text-indigo-600 font-bold">{res.correctCount} / {res.totalQuestions}</td>
-                                                <td className="px-6 py-4 text-center">
-                                                    <span className="text-lg font-black text-gray-900">{res.score?.toFixed(0)}</span>
-                                                </td>
-                                                <td className="px-6 py-4 text-center">
-                                                    <span className={`px-2 py-1 rounded-md text-[10px] font-bold uppercase ${
-                                                        category === 'Istimewa' ? 'bg-green-100 text-green-700' :
-                                                        category === 'Baik' ? 'bg-blue-100 text-blue-700' :
-                                                        category === 'Memadai' ? 'bg-yellow-100 text-yellow-700' : 'bg-red-100 text-red-700'
-                                                    }`}>
-                                                        {category}
-                                                    </span>
-                                                </td>
+                                                {res.examType === 'survey_karakter' ? <td className="px-6 py-4 text-sm text-gray-700"><div className="space-y-2">{(res.surveyResponses || []).map(item=><div key={item.questionNo} className="border-b last:border-0 pb-1"><span className="font-semibold">{item.questionNo}. {item.question}</span><div className="text-violet-700">Jawaban: <b>{item.response}</b></div></div>)}</div></td> : <><td className="px-6 py-4 text-center text-indigo-600 font-bold">{res.correctCount} / {res.totalQuestions}</td><td className="px-6 py-4 text-center"><span className="text-lg font-black text-gray-900">{res.score?.toFixed(0)}</span></td><td className="px-6 py-4 text-center"><span className={`px-2 py-1 rounded-md text-[10px] font-bold uppercase ${category === 'Istimewa' ? 'bg-green-100 text-green-700' : category === 'Baik' ? 'bg-blue-100 text-blue-700' : category === 'Memadai' ? 'bg-yellow-100 text-yellow-700' : 'bg-red-100 text-red-700'}`}>{category}</span></td></>}
                                             </tr>
                                         );
                                     })}
@@ -4101,6 +4167,33 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
         // PORTAL MURID: PILIH BELAJAR MATERI ATAU MENGIKUTI TRYOUT
         // Materi diringkas berdasarkan kerangka TKA SD/MI pada lampiran.
         // ============================================================
+        const SURVEY_SCALES = {
+            frequency: ['Selalu', 'Sering', 'Kadang-kadang', 'Tidak Pernah'],
+            suitability: ['Sangat Tidak Sesuai', 'Tidak Sesuai', 'Sesuai', 'Sangat Sesuai'],
+            willingness: ['Tidak Pernah Bersedia', 'Kadang-kadang Bersedia', 'Selalu Bersedia'],
+            agreement: ['Tidak Setuju', 'Kurang Setuju', 'Setuju', 'Sangat Setuju']
+        };
+        const SurveyGeneratorModal = ({ onCancel, onGenerate }) => {
+            const [title, setTitle] = useState('Survey Karakter');
+            const [theme, setTheme] = useState('Kemandirian dan tanggung jawab');
+            const [scale, setScale] = useState('frequency');
+            const [count, setCount] = useState(10);
+            const [customItems, setCustomItems] = useState('');
+            const templates = {
+                'Kemandirian dan tanggung jawab': ['Saya menyelesaikan tugas sekolah sesuai waktu yang ditentukan.','Saya menyiapkan perlengkapan belajar tanpa harus selalu diingatkan.','Saya mengakui kesalahan ketika melakukan kekeliruan.','Saya menjaga barang milik sendiri dan milik bersama.','Saya berusaha menyelesaikan masalah sebelum meminta bantuan.','Saya melaksanakan tugas piket sesuai jadwal.','Saya berani menyampaikan pendapat dengan sopan.','Saya belajar dari pengalaman ketika melakukan kesalahan.'],
+                'Gotong royong dan kepedulian': ['Saya menawarkan bantuan ketika melihat teman mengalami kesulitan.','Saya mau bekerja sama dengan teman yang memiliki pendapat berbeda.','Saya mendengarkan teman ketika mereka berbicara.','Saya ikut menjaga kebersihan lingkungan sekolah.','Saya menghargai hasil kerja kelompok.','Saya berbagi tugas secara adil saat bekerja kelompok.','Saya memperlakukan semua teman dengan hormat.','Saya peduli ketika ada teman yang membutuhkan dukungan.'],
+                'Kejujuran dan integritas': ['Saya menyampaikan sesuatu sesuai dengan keadaan sebenarnya.','Saya mengembalikan barang yang bukan milik saya.','Saya mengerjakan tugas dengan usaha sendiri.','Saya berani mengatakan yang sebenarnya meskipun terasa sulit.','Saya menaati kesepakatan yang telah dibuat bersama.','Saya tidak menyalahkan orang lain atas kesalahan saya.','Saya meminta izin sebelum menggunakan barang milik orang lain.','Saya berusaha konsisten antara perkataan dan tindakan.'],
+                'Disiplin dan kebiasaan positif': ['Saya datang ke sekolah sesuai waktu yang ditentukan.','Saya mengikuti aturan kelas yang telah disepakati.','Saya menjaga ketertiban saat kegiatan belajar berlangsung.','Saya mengatur waktu untuk belajar dan beristirahat.','Saya menyelesaikan kegiatan sesuai urutan yang direncanakan.','Saya menjaga kebersihan ruang kelas setelah digunakan.','Saya tetap berusaha fokus ketika mengerjakan tugas.','Saya menggunakan perangkat digital sesuai aturan.']
+            };
+            const generate = () => {
+                const custom = customItems.split(/\n+/).map(x=>x.trim()).filter(Boolean);
+                const pool = custom.length ? custom : (templates[theme] || templates['Kemandirian dan tanggung jawab']);
+                const items = Array.from({length:Math.max(1,Math.min(40,Number(count)||10))},(_,i)=>pool[i%pool.length]);
+                onGenerate({ title: title.trim() || 'Survey Karakter', theme, scale, questions: items.map((text,i)=>({id:`survey_${Date.now()}_${i}`, type:'survey', subject:'Survey Karakter', element:theme, text, options:SURVEY_SCALES[scale], surveyScale:scale, questionForm:'Pernyataan Survey Karakter'})) });
+            };
+            return <div className="fixed inset-0 z-[90] bg-black/50 flex items-center justify-center p-4"><div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[92vh] overflow-y-auto"><div className="p-5 border-b"><h3 className="text-xl font-extrabold text-gray-800">🧭 Generator Survey Karakter</h3><p className="text-sm text-gray-500">Buat pernyataan untuk mengetahui respons siswa. Tidak ada kunci jawaban dan tidak menghasilkan skor.</p></div><div className="p-5 space-y-4"><label className="block text-sm font-bold">Judul paket<input value={title} onChange={e=>setTitle(e.target.value)} className="mt-1 w-full p-2 border rounded-lg"/></label><label className="block text-sm font-bold">Tema karakter<select value={theme} onChange={e=>setTheme(e.target.value)} className="mt-1 w-full p-2 border rounded-lg">{Object.keys(templates).map(x=><option key={x}>{x}</option>)}</select></label><label className="block text-sm font-bold">Skala respons<select value={scale} onChange={e=>setScale(e.target.value)} className="mt-1 w-full p-2 border rounded-lg"><option value="frequency">Selalu – Sering – Kadang-kadang – Tidak Pernah</option><option value="suitability">Sangat Tidak Sesuai – Tidak Sesuai – Sesuai – Sangat Sesuai</option><option value="willingness">Tidak Pernah Bersedia – Kadang-kadang Bersedia – Selalu Bersedia</option><option value="agreement">Tidak Setuju – Kurang Setuju – Setuju – Sangat Setuju</option></select><span className="block text-xs text-gray-500 mt-1">{SURVEY_SCALES[scale].join(' · ')}</span></label><label className="block text-sm font-bold">Jumlah pernyataan<input type="number" min="1" max="40" value={count} onChange={e=>setCount(e.target.value)} className="mt-1 w-full p-2 border rounded-lg"/></label><label className="block text-sm font-bold">Pernyataan khusus (opsional, satu per baris)<textarea value={customItems} onChange={e=>setCustomItems(e.target.value)} rows="4" placeholder="Isi jika ingin menggunakan pernyataan buatan sendiri. Jika kosong, sistem memakai bank pernyataan sesuai tema." className="mt-1 w-full p-2 border rounded-lg"/></label><div className="p-3 rounded-lg bg-amber-50 text-amber-800 text-xs">Hasil survei bersifat deskriptif. Guru melihat jawaban siswa, bukan nilai, peringkat, atau label karakter otomatis.</div></div><div className="p-5 border-t flex justify-end gap-2"><button onClick={onCancel} className="px-4 py-2 rounded-lg border">Batal</button><button onClick={generate} className="px-4 py-2 rounded-lg bg-indigo-600 text-white font-bold">Buat Survey</button></div></div></div>;
+        };
+
         const StudentPortal = ({ onRead, onTryout, onBack }) => (
             <div className="min-h-screen bg-gradient-to-br from-sky-50 to-indigo-100 p-4 md:p-8">
                 <div className="max-w-4xl mx-auto">
@@ -5904,6 +5997,7 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
             return (
                 <div className="w-full">
                     {question.image && (<div className="mb-4"><img src={question.image} alt={question.imageAlt || question.imageDescription || "Ilustrasi soal"} className="max-w-full h-auto max-h-80 rounded-lg border border-gray-200 shadow-sm object-contain mx-auto" /></div>)}
+                    {question.type === 'survey' && (<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">{(question.options || []).map((opt,idx)=><button key={idx} type="button" onClick={()=>onAnswer(opt)} className={`text-left p-4 rounded-xl border-2 font-semibold transition ${currentAnswer===opt?'border-violet-500 bg-violet-50 text-violet-900':'border-gray-200 hover:bg-violet-50'}`}>{opt}</button>)}</div>)}
                     {question.type === 'single' && (<div className="space-y-3">{question.options.map((opt, idx) => (<button key={idx} onClick={() => onAnswer(opt)} className={`w-full text-left p-4 rounded-lg border-2 transition-all flex flex-col md:flex-row md:items-center gap-3 ${currentAnswer === opt ? 'border-blue-500 bg-blue-50 text-blue-900' : 'border-gray-200 hover:bg-gray-50'}`}><div className="flex items-center gap-3 w-full"><div className={`w-6 h-6 rounded-full border-2 flex-shrink-0 flex items-center justify-center ${currentAnswer === opt ? 'border-blue-500 bg-blue-500' : 'border-gray-300'}`}>{currentAnswer === opt && <div className="w-2 h-2 bg-white rounded-full"></div>}</div><span className="font-medium text-lg flex-1">{opt}</span></div>{question.optionImages && question.optionImages[idx] && (<img src={question.optionImages[idx]} alt="Opsi" className="mt-2 md:mt-0 h-24 w-auto rounded border bg-white object-contain self-start md:self-center" />)}</button>))}</div>)}
                     {question.type === 'complex' && (<div className="space-y-3"><p className="text-sm text-gray-500 italic mb-2">* Pilih lebih dari satu jawaban</p>{question.options.map((opt, idx) => { const isSel = Array.isArray(currentAnswer) ? currentAnswer.includes(opt) : false; const toggle = () => { const current = Array.isArray(currentAnswer) ? currentAnswer : []; if (current.includes(opt)) onAnswer(current.filter(i => i !== opt)); else onAnswer([...current, opt]); }; return (<button key={idx} onClick={toggle} className={`w-full text-left p-4 rounded-lg border-2 transition-all flex flex-col md:flex-row md:items-center gap-3 ${isSel ? 'border-purple-500 bg-purple-50 text-purple-900' : 'border-gray-200 hover:bg-gray-50'}`}><div className="flex items-center gap-3 w-full"><div className={`w-6 h-6 rounded border-2 flex-shrink-0 flex items-center justify-center ${isSel ? 'border-purple-500 bg-purple-500' : 'border-gray-300'}`}>{isSel && <CheckSquare className="w-4 h-4 text-white" />}</div><span className="font-medium text-lg flex-1">{opt}</span></div>{question.optionImages && question.optionImages[idx] && (<img src={question.optionImages[idx]} alt="Opsi" className="mt-2 md:mt-0 h-24 w-auto rounded border bg-white object-contain self-start md:self-center" />)}</button>); })}</div>)}
                     {question.type === 'statement' && (getEffectiveStatementMode(question) === 'custom' ? <div className="border rounded-lg overflow-hidden"><table className="w-full"><thead className="bg-gray-100 border-b"><tr><th className="p-3 text-left text-gray-700">Pernyataan</th><th className="p-3 text-center text-gray-700">Pilih kategori jawaban</th></tr></thead><tbody className="divide-y">{question.statements.map(s => { const answers = currentAnswer || {}; return <tr key={s.id} className="hover:bg-gray-50"><td className="p-3"><div>{s.text}</div>{s.image && <img src={s.image} alt="Gambar pernyataan" className="mt-2 max-w-full max-h-48 object-contain rounded border bg-white"/>}</td><td className="p-3"><div className="flex flex-wrap gap-3 justify-center">{(question.categories || []).map(cat => <label key={cat} className="inline-flex items-center gap-1 text-sm cursor-pointer"><input type="radio" name={`s-${s.id}`} checked={answers[s.id] === cat} onChange={() => onAnswer({...answers, [s.id]: cat})} className="w-4 h-4"/>{cat}</label>)}</div></td></tr>; })}</tbody></table></div> : <div className="border rounded-lg overflow-hidden"><table className="w-full"><thead className="bg-gray-100 border-b"><tr><th className="p-3 text-left text-gray-700">Pernyataan</th><th className="p-3 w-28 text-center text-green-700">{labelTrue}</th><th className="p-3 w-28 text-center text-red-700">{labelFalse}</th></tr></thead><tbody className="divide-y">{question.statements.map((s) => { const answers = currentAnswer || {}; return (<tr key={s.id} className="hover:bg-gray-50"><td className="p-3"><div>{s.text}</div>{s.image && <img src={s.image} alt="Gambar pernyataan" className="mt-2 max-w-full max-h-48 object-contain rounded border bg-white"/>}</td><td className="p-3 text-center"><input type="radio" name={`s-${s.id}`} checked={answers[s.id]===true} onChange={() => onAnswer({...answers, [s.id]: true})} className="w-5 h-5 text-green-600"/></td><td className="p-3 text-center"><input type="radio" name={`s-${s.id}`} checked={answers[s.id]===false} onChange={() => onAnswer({...answers, [s.id]: false})} className="w-5 h-5 text-red-600"/></td></tr>) })}</tbody></table></div>)}
@@ -6039,10 +6133,12 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                 submitLockRef.current = true;
                 try {
                     let correctCount = 0;
-                    const totalQuestions = examData.questions.length;
+                    const isSurvey = examData.examType === 'survey_karakter' || examData.questions.every(q => q.type === 'survey');
+                    const scoredQuestions = examData.questions.filter(q => q.type !== 'survey');
+                    const totalQuestions = isSurvey ? 0 : scoredQuestions.length;
 
                     // 1. Menghitung skor berdasarkan jawaban yang tersimpan
-                    examData.questions.forEach((q) => {
+                    scoredQuestions.forEach((q) => {
                         const userAnswer = answers[q.id];
                         if (!userAnswer) return;
 
@@ -6061,14 +6157,15 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                         }
                     });
 
-                    const score = totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0;
+                    const score = isSurvey ? null : (totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0);
 
                     // 2. Menyiapkan data hasil untuk dikirim
                     const questionAnalysis = examData.questions.map((q, index) => {
                         const userAnswer = answers[q.id];
                         let isBlank = userAnswer === undefined || userAnswer === null || userAnswer === '' || (Array.isArray(userAnswer) && userAnswer.length === 0) || (q.type === 'statement' && (!userAnswer || Object.keys(userAnswer).length === 0));
                         let isCorrect = false;
-                        if (!isBlank && q.type === 'single') isCorrect = userAnswer === q.correct;
+                        if (q.type === 'survey') isCorrect = null;
+                        else if (!isBlank && q.type === 'single') isCorrect = userAnswer === q.correct;
                         else if (!isBlank && q.type === 'complex') isCorrect = Array.isArray(userAnswer) && Array.isArray(q.correct) && userAnswer.length === q.correct.length && userAnswer.every(val => q.correct.includes(val));
                         else if (!isBlank && q.type === 'statement') isCorrect = Array.isArray(q.statements) && q.statements.every(st => userAnswer[st.id] === st.correct);
                         return {
@@ -6110,7 +6207,9 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                         token: examData.token,
                         examTitle: examData.title,
                         teacherId: examData.teacherId,
-                        correctCount, totalQuestions, score, questionAnalysis,
+                        examType: isSurvey ? 'survey_karakter' : 'tryout_tka',
+                        correctCount: isSurvey ? null : correctCount, totalQuestions, score, questionAnalysis,
+                        surveyResponses: isSurvey ? examData.questions.map((q,index)=>({questionNo:index+1, question:q.text, response:answers[q.id] ?? 'Tidak dijawab', scale:q.surveyScale || 'frequency'})) : null,
                         violationCount,
                         violationLimit: 3,
                         submittedAt: new Date().toISOString()
@@ -6426,7 +6525,7 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                     </div>
                                     <div className="border-t border-slate-100 pt-4">
                                         <p className="text-xs font-bold text-slate-500 mb-3">
-                                            {currentQ.type === 'statement' ? 'Pilih Benar atau Salah untuk setiap pernyataan berikut:' : currentQ.type === 'complex' ? 'Pilih semua jawaban yang benar:' : 'Pilih satu jawaban yang paling tepat:'}
+                                            {currentQ.type === 'survey' ? 'Pilih respons yang paling menggambarkan diri atau pengalamanmu. Tidak ada jawaban benar atau salah.' : currentQ.type === 'statement' ? 'Pilih Benar atau Salah untuk setiap pernyataan berikut:' : currentQ.type === 'complex' ? 'Pilih semua jawaban yang benar:' : 'Pilih satu jawaban yang paling tepat:'}
                                         </p>
                                         <QuestionRenderer question={currentQ} currentAnswer={answers[currentQ.id]} onAnswer={(val) => setAnswers(p => ({...p, [currentQ.id]: val}))} />
                                     </div>
@@ -6503,16 +6602,19 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                     <div className="max-w-3xl mx-auto">
                         <div className="bg-white p-6 md:p-8 rounded-2xl shadow-xl text-center">
                             <div className="text-yellow-500 mx-auto mb-4 w-20 h-20 flex items-center justify-center"><Award size={80}/></div>
-                            <h2 className="text-3xl font-bold text-gray-800 mb-2">Hasil Ujian</h2>
-                            <p className="text-gray-500 mb-6">{result.studentName}</p>
-                            <div className="bg-blue-50 p-6 rounded-xl border border-blue-100 mb-6">
-                                <div className="text-5xl font-extrabold text-blue-600 mb-2">{Number(result.score || 0).toFixed(2)}</div>
-                                <div className="text-sm text-blue-800 font-medium">Nilai Akhir</div>
-                                <div className="mt-2 text-sm font-bold px-3 py-1 bg-white rounded border border-blue-200 inline-block text-blue-600">{getScoreCategory(result.score || 0)}</div>
-                            </div>
-                            <p className="text-gray-600 mb-6">Benar {result.correctCount} dari {result.totalQuestions} Soal</p>
+                            <h2 className="text-3xl font-bold text-gray-800 mb-2">{result.examType === 'survey_karakter' ? 'Survey Karakter Selesai' : 'Hasil Ujian'}</h2>
+                            <p className="text-gray-500 mb-6">{result.studentName}</p>{result.examType === 'survey_karakter' && <p className="mb-6 text-violet-700 bg-violet-50 rounded-lg p-3">Terima kasih. Jawabanmu telah direkam untuk dibaca guru. Survey ini tidak memiliki skor atau jawaban benar/salah.</p>}
+                            {result.examType !== 'survey_karakter' && <>
+                                <div className="bg-blue-50 p-6 rounded-xl border border-blue-100 mb-6">
+                                    <div className="text-5xl font-extrabold text-blue-600 mb-2">{Number(result.score || 0).toFixed(2)}</div>
+                                    <div className="text-sm text-blue-800 font-medium">Nilai Akhir</div>
+                                    <div className="mt-2 text-sm font-bold px-3 py-1 bg-white rounded border border-blue-200 inline-block text-blue-600">{getScoreCategory(result.score || 0)}</div>
+                                </div>
+                                <p className="text-gray-600 mb-6">Benar {result.correctCount} dari {result.totalQuestions} Soal</p>
+                            </>}
 
-                            <div className="space-y-3">
+                            {result.examType === 'survey_karakter' && <div className="text-left border rounded-xl overflow-hidden mb-5"><div className="bg-violet-50 p-3 font-bold text-violet-800">Ringkasan respons Anda</div>{(result.surveyResponses || []).map(item=><div key={item.questionNo} className="p-3 border-t text-sm"><div className="font-medium">{item.questionNo}. {item.question}</div><div className="text-violet-700 mt-1">Respons: <b>{item.response}</b></div></div>)}</div>}
+                            {result.examType !== 'survey_karakter' && <div className="space-y-3">
                                 <button
                                     onClick={() => setShowReview(true)}
                                     disabled={!analysis.length}
@@ -6523,8 +6625,8 @@ Setelah menyusun ulang, lakukan pemeriksaan mandiri: baca soal sebagai peserta, 
                                 {!analysis.length && (
                                     <p className="text-xs text-gray-500">Rincian pembahasan tidak tersedia untuk hasil ujian lama.</p>
                                 )}
-                                <button onClick={onLogout} className="w-full py-3 bg-gray-800 text-white rounded-lg font-bold hover:bg-gray-900">Kembali ke Menu</button>
-                            </div>
+                            </div>}
+                            <button onClick={onLogout} className="w-full mt-4 py-3 bg-gray-800 text-white rounded-lg font-bold hover:bg-gray-900">Kembali ke Menu</button>
                         </div>
                     </div>
 
